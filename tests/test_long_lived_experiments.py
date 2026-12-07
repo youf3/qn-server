@@ -5,7 +5,7 @@ import json
 import os
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -187,14 +187,33 @@ class TestLongLivedExperiments(QuantnetTest):
         assert not ok_excl_ll
 
     def test_plugin_aggregators_and_ttl_indexes(self):
-        egp_cls = _load_plugin_exp("egp/egp/experiment.py", "EntanglementGeneration")
-        spg_cls = _load_plugin_exp("spg/spg/experiment.py", "SinglePhotonGeneration")
-        bsm_cls = _load_plugin_exp("bsm/bsm/experiment.py", "BSMExperiment")
+        # Standard EGP/SPG/BSM plugins remain strictly non-long-lived
+        for rel, cls_name in (
+            ("egp/egp/experiment.py", "EntanglementGeneration"),
+            ("spg/spg/experiment.py", "SinglePhotonGeneration"),
+            ("bsm/bsm/experiment.py", "BSMExperiment"),
+        ):
+            orig_cls = _load_plugin_exp(rel, cls_name)
+            assert orig_cls.supports_long_lived is False
+
+        egp_cls = _load_plugin_exp("longlived/longlived/experiment.py", "LongLivedEntanglement")
+        spg_cls = _load_plugin_exp("longlived/longlived/experiment.py", "LongLivedPhotonSource")
+        spg_single_cls = _load_plugin_exp("longlived/longlived/experiment.py", "LongLivedSinglePhotonSource")
+        shared_cls = _load_plugin_exp("longlived/longlived/experiment.py", "LongLivedSharedMonitor")
+        shared_res_cls = _load_plugin_exp("longlived/longlived/experiment.py", "LongLivedSharedResidentMonitor")
+        bsm_cls = _load_plugin_exp("longlived/longlived/experiment.py", "LongLivedBSMStability")
 
         assert egp_cls.supports_long_lived is True
         assert egp_cls.execution_mode == "periodic_burst"
         assert egp_cls.allow_interleaving is False
         assert spg_cls.execution_mode == "continuous_resident"
+        assert spg_single_cls.execution_mode == "continuous_resident"
+        assert spg_single_cls.allow_interleaving is False
+        assert len(spg_single_cls.agent_sequences) == 1
+        assert shared_cls.allow_interleaving is True
+        assert shared_res_cls.execution_mode == "continuous_resident"
+        assert shared_res_cls.allow_interleaving is True
+        assert len(shared_res_cls.agent_sequences) == 1
         assert bsm_cls.execution_mode == "continuous_resident"
 
         s = {}
@@ -433,5 +452,99 @@ class TestLongLivedExperiments(QuantnetTest):
             await asyncio.sleep(0.05)
             for t in list(proto._bg_tasks):
                 t.cancel()
+
+        asyncio.run(_run())
+
+    def test_two_different_long_lived_types_concurrent_and_short_interleaving(self):
+        async def _run():
+            ctx, mgr, req_mgr, _ = self._make_ctx_and_rm()
+
+            class _SharedBurstExp(_BurstExp):
+                name = "Test Shared Burst Exp"
+                allow_interleaving = True
+
+            req_mgr.translator.exp_defs.append(_SharedBurstExp)
+
+            async def fake_burst(exp_id, exp_def, exp_params, agents):
+                aid = agents[0]
+                return (
+                    Code.OK,
+                    {aid: {"agentId": aid, "status": {"code": 0}, "result": {"bell_pairs_generated": 3}}},
+                    None,
+                )
+
+            req_mgr.translator.execute_single_burst = fake_burst
+            req_mgr.translator.translate_request = AsyncMock(return_value=Code.OK)
+
+            req_burst = req_mgr.new_request(
+                payload={"cmd": "submit"},
+                parameters=RequestParameter(
+                    exp_name="Test Shared Burst Exp",
+                    path=["LBNL-Q"],
+                    schedule={"duration_sec": 30, "interval_sec": 0.15},
+                ),
+            )
+            req_res = req_mgr.new_request(
+                payload={"cmd": "submit"},
+                parameters=RequestParameter(
+                    exp_name="Test Resident Exp",
+                    path=["UCB-Q"],
+                    schedule={"duration_sec": 30, "interval_sec": 0.15},
+                ),
+            )
+
+            rc_b = await req_mgr.noSchedule(req_burst, blocking=True)
+            rc_r = await req_mgr.noSchedule(req_res, blocking=True)
+            assert rc_b == Code.RUNNING
+            assert rc_r == Code.RUNNING
+
+            await asyncio.sleep(0.45)
+            assert req_burst.result["summary"]["ticks_completed"] >= 2
+            assert req_res.result["summary"]["ticks_completed"] >= 2
+
+            # Short experiment on interleavable LBNL-Q succeeds while both long-lived run
+            short_ok = await req_mgr.translator.start_experiment(
+                {"id": "short-ok", "exp_name": "Test Shared Burst Exp", "path": ["LBNL-Q"]}
+            )
+            assert short_ok == Code.OK
+
+            # Exclusive long-lived experiment on already-shared LBNL-Q is rejected
+            req_excl_clash = req_mgr.new_request(
+                payload={"cmd": "submit"},
+                parameters=RequestParameter(
+                    exp_name="Test Burst Exp",
+                    path=["LBNL-Q"],
+                    schedule={"duration_sec": 30, "interval_sec": 0.15},
+                ),
+            )
+            assert await req_mgr.noSchedule(req_excl_clash, blocking=True) == Code.RESOURCE_BUSY
+
+            # Swap UCB-Q to exclusive long-lived: LBNL-Q stays interleavable while UCB-Q blocks short
+            assert (await mgr.cancel(req_res.id))[0] == Code.CANCELLED
+            req_excl_ucb = req_mgr.new_request(
+                payload={"cmd": "submit"},
+                parameters=RequestParameter(
+                    exp_name="Test Burst Exp",
+                    path=["UCB-Q"],
+                    schedule={"duration_sec": 30, "interval_sec": 0.15},
+                ),
+            )
+            assert await req_mgr.noSchedule(req_excl_ucb, blocking=True) == Code.RUNNING
+
+            assert (
+                await req_mgr.translator.start_experiment(
+                    {"id": "short-lbnl", "exp_name": "Test Shared Burst Exp", "path": ["LBNL-Q"]}
+                )
+                == Code.OK
+            )
+            assert (
+                await req_mgr.translator.start_experiment(
+                    {"id": "short-ucb", "exp_name": "Test Burst Exp", "path": ["UCB-Q"]}
+                )
+                == Code.RESOURCE_BUSY
+            )
+
+            await mgr.cancel(req_burst.id)
+            await mgr.cancel(req_excl_ucb.id)
 
         asyncio.run(_run())

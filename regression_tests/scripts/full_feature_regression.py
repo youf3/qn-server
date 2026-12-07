@@ -22,8 +22,11 @@ topics, and verifies in a single integrated run:
   12. Multi-agent stop & restart resilience (stop UCB-Q, LBNL-BSM, UCB-BSM ->
       verify neighbor link degradation & EGP routing rejection while stopped ->
       restart agents -> verify link adjacency re-convergence -> verify PingPong,
-      EGP, and BSM plugins succeed across restarted agents)
-  13. Subprocess health (all 9 processes alive) and log cleanliness
+      EGP, LongLived, and BSM plugins succeed across restarted agents)
+  13. LongLived plugin (two concurrent long-lived types: periodic_burst
+      shared_monitor + continuous_resident shared_resident, concurrent short
+      EGP/SPG allowed, exclusive RESOURCE_BUSY enforcement, pause/resume/cancel)
+  14. Subprocess health (all 9 processes alive) and log cleanliness
 
 Prerequisites:
   - mosquitto running on localhost:1883
@@ -101,7 +104,7 @@ def clean_mongodb(host="localhost", port=27017):
 def load_plugin_schemas():
     """Load all plugin schemas once into quantnet_mq Schema registry."""
     schema_dir = os.path.join(WORKSPACE, "qn-plugins", "plugins", "schema")
-    for name in ("pingpong", "spg", "egp", "dqc", "bsm"):
+    for name in ("pingpong", "spg", "egp", "dqc", "bsm", "longlived"):
         Schema.load_schema(os.path.join(schema_dir, f"{name}.yaml"), ns=name)
 
 
@@ -253,11 +256,15 @@ class TelemetryCollector:
         self.link_states = {}
         self.link_events = []
         self.probe_events = []
+        self.tick_events = []
         self.experiment_data = []
 
     async def on_monitor(self, raw_msg):
         try:
             data = json.loads(raw_msg) if isinstance(raw_msg, (str, bytes)) else raw_msg
+            if data.get("eventType") == "experimentTick":
+                self.tick_events.append(data)
+                return
             if data.get("eventType") != "linkStateUpdate":
                 return
             val = data.get("value", {})
@@ -797,6 +804,137 @@ async def test_link_calibration(collector, host="localhost"):
         await client.stop()
 
 
+async def test_longlived(collector, host="localhost"):
+    """Verify LongLived plugin (two concurrent types + concurrent short EGP/SPG + exclusive lock)."""
+    client = RPCClient(f"ll-{uuid.uuid4().hex[:8]}", host=host)
+    client.set_handler("longlivedRequest", None, "quantnet_mq.schema.models.longlived.longlivedRequest")
+    client.set_handler("longlivedQuery", None, "quantnet_mq.schema.models.longlived.longlivedQuery")
+    await client.start()
+    rid_burst = None
+    rid_res = None
+    rid_excl = None
+    try:
+        r_burst = json.loads(
+            await client.call(
+                "longlivedRequest",
+                {
+                    "nodes": ["LBNL-Q"],
+                    "expType": "shared_monitor",
+                    "rate": 10,
+                    "schedule": {"duration_sec": 30, "interval_sec": 2, "on_out_of_spec": "continue"},
+                },
+                timeout=20.0,
+            )
+        )
+        r_res = json.loads(
+            await client.call(
+                "longlivedRequest",
+                {
+                    "nodes": ["UCB-Q"],
+                    "expType": "shared_resident",
+                    "rate": 10,
+                    "schedule": {"duration_sec": 30, "interval_sec": 2, "on_out_of_spec": "continue"},
+                },
+                timeout=20.0,
+            )
+        )
+        if r_burst.get("status", {}).get("code") != Code.RUNNING.value:
+            return False, f"shared_monitor submit failed: {r_burst}"
+        if r_res.get("status", {}).get("code") != Code.RUNNING.value:
+            return False, f"shared_resident submit failed: {r_res}"
+        rid_burst = r_burst["rid"]
+        rid_res = r_res["rid"]
+
+        # Wait for >= 1 completed tick on both long-lived types
+        burst_sum = {}
+        res_sum = {}
+        for _ in range(24):
+            await asyncio.sleep(0.5)
+            qb = json.loads(await client.call("longlivedQuery", {"rid": rid_burst, "action": "ticks"}, timeout=10.0))
+            qr = json.loads(await client.call("longlivedQuery", {"rid": rid_res, "action": "ticks"}, timeout=10.0))
+            burst_sum = qb.get("summary") or {}
+            res_sum = qr.get("summary") or {}
+            if burst_sum.get("ticks_completed", 0) >= 1 and res_sum.get("ticks_completed", 0) >= 1:
+                break
+
+        if burst_sum.get("ticks_completed", 0) < 1 or res_sum.get("ticks_completed", 0) < 1:
+            return False, f"ticks incomplete burst={burst_sum}, res={res_sum}"
+
+        pre_b = int(burst_sum.get("last_seq", -1))
+        pre_r = int(res_sum.get("last_seq", -1))
+
+        # Run concurrent short EGP & SPG while both long-lived types are active
+        egp_ok, egp_details = await test_egp(expect_reject=False, host=host)
+        spg_ok, spg_details = await test_spg(host=host)
+        if not egp_ok or not spg_ok:
+            return False, f"concurrent short failed egp={egp_details}, spg={spg_details}"
+
+        await asyncio.sleep(2.2)
+        st_b = json.loads(await client.call("longlivedQuery", {"rid": rid_burst, "action": "status"}, timeout=10.0))
+        st_r = json.loads(await client.call("longlivedQuery", {"rid": rid_res, "action": "status"}, timeout=10.0))
+        post_b = (st_b.get("summary") or {}).get("last_seq", -1)
+        post_r = (st_r.get("summary") or {}).get("last_seq", -1)
+        if post_b <= pre_b or post_r <= pre_r:
+            return False, f"longlived stopped advancing during short exps: b={st_b}, r={st_r}"
+
+        # Switch UCB-Q to exclusive spg resident and confirm short SPG is blocked with RESOURCE_BUSY
+        await client.call("longlivedQuery", {"rid": rid_res, "action": "cancel"}, timeout=10.0)
+        rid_res = None
+        r_excl = json.loads(
+            await client.call(
+                "longlivedRequest",
+                {
+                    "nodes": ["UCB-Q"],
+                    "expType": "spg",
+                    "rate": 10,
+                    "schedule": {"duration_sec": 20, "interval_sec": 2, "on_out_of_spec": "continue"},
+                },
+                timeout=15.0,
+            )
+        )
+        if r_excl.get("status", {}).get("code") != Code.RUNNING.value:
+            return False, f"exclusive spg submit failed: {r_excl}"
+        rid_excl = r_excl["rid"]
+
+        spg_client = RPCClient(f"ll-spg-chk-{uuid.uuid4().hex[:8]}", host=host)
+        spg_client.set_handler("spgRequest", None, "quantnet_mq.schema.models.spg.spgRequest")
+        await spg_client.start()
+        try:
+            busy_resp = json.loads(
+                await spg_client.call(
+                    "spgRequest", {"nodes": ["LBNL-Q", "UCB-Q"], "rate": 10, "duration": 1}, timeout=15.0
+                )
+            )
+        finally:
+            await spg_client.stop()
+        if busy_resp.get("status", {}).get("code") != Code.RESOURCE_BUSY.value:
+            return False, f"expected RESOURCE_BUSY under exclusive resident, got {busy_resp}"
+
+        # Verify pause/resume/cancel
+        p_resp = json.loads(await client.call("longlivedQuery", {"rid": rid_excl, "action": "pause"}, timeout=10.0))
+        res_resp = json.loads(await client.call("longlivedQuery", {"rid": rid_excl, "action": "resume"}, timeout=10.0))
+        c_excl = json.loads(await client.call("longlivedQuery", {"rid": rid_excl, "action": "cancel"}, timeout=10.0))
+        rid_excl = None
+        c_burst = json.loads(await client.call("longlivedQuery", {"rid": rid_burst, "action": "cancel"}, timeout=10.0))
+        rid_burst = None
+        ctrl_ok = (
+            p_resp.get("status", {}).get("code") == Code.PAUSED.value
+            and res_resp.get("status", {}).get("code") == Code.RUNNING.value
+            and c_excl.get("status", {}).get("code") == Code.CANCELLED.value
+            and c_burst.get("status", {}).get("code") == Code.CANCELLED.value
+        )
+        tick_cnt = len(collector.tick_events)
+        return ctrl_ok, f"2 LL types + concurrent EGP/SPG + busy lock ok ({tick_cnt} tick events)"
+    finally:
+        for rid in (rid_burst, rid_res, rid_excl):
+            if rid:
+                try:
+                    await client.call("longlivedQuery", {"rid": rid, "action": "cancel"}, timeout=5.0)
+                except Exception:
+                    pass
+        await client.stop()
+
+
 async def test_bsm(host="localhost"):
     """Verify BSM plugin (bsmRequest + bsmQuery)."""
     client = RPCClient(f"bsm-{uuid.uuid4().hex[:8]}", host=host)
@@ -1171,16 +1309,21 @@ async def main():
             ("17. Post-Restart PingPong+EGP", sr_res["post_plugins_ok"], sr_res["post_plugins_details"])
         )
 
-        # 14. Test BSM plugin (also exercises restarted UCB-Q & LBNL-BSM; reserves 60s of slots)
-        log.info("Phase 11: Testing BSM plugin on restarted agents (bsmRequest + bsmQuery)...")
-        bsm_ok, bsm_details = await test_bsm()
-        summary_rows.append(("18. BSM Plugin (Post-Restart)", bsm_ok, bsm_details))
+        # 14. Test LongLived plugin (concurrent periodic_burst + continuous_resident)
+        log.info("Phase 11: Testing LongLived plugin (two concurrent types + short interleaving)...")
+        ll_ok, ll_details = await test_longlived(collector)
+        summary_rows.append(("18. Long-Lived Multi-Exp", ll_ok, ll_details))
 
-        # 15. Check subprocess health and logs
+        # 15. Test BSM plugin (also exercises restarted UCB-Q & LBNL-BSM; reserves 60s of slots)
+        log.info("Phase 12: Testing BSM plugin on restarted agents (bsmRequest + bsmQuery)...")
+        bsm_ok, bsm_details = await test_bsm()
+        summary_rows.append(("19. BSM Plugin (Post-Restart)", bsm_ok, bsm_details))
+
+        # 16. Check subprocess health and logs
         active_procs = ([ctrl_proc] if ctrl_proc else []) + list(agent_procs.values())
         procs_ok = all(proc.poll() is None for proc in active_procs)
         procs_details = f"{sum(1 for p in active_procs if p.poll() is None)}/{len(active_procs)} processes alive"
-        summary_rows.append(("19. Subprocesses Alive", procs_ok, procs_details))
+        summary_rows.append(("20. Subprocesses Alive", procs_ok, procs_details))
 
         log_errors = check_logs(
             log_files,
@@ -1192,7 +1335,7 @@ async def main():
         )
         log_ok = len(log_errors) == 0
         log_details = "0 unexpected errors" if log_ok else f"{len(log_errors)} errors found"
-        summary_rows.append(("20. Log Cleanliness", log_ok, log_details))
+        summary_rows.append(("21. Log Cleanliness", log_ok, log_details))
 
         # Print comprehensive summary table
         print("\n" + "=" * 88)
