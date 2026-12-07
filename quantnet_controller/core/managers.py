@@ -369,6 +369,8 @@ class ControllerContextManager:
         msgclient=None,
         config: Config = None,
         rm: ResourceManager = None,
+        reservation_table: object = None,
+        long_lived_mgr: object = None,
     ):
         self._plugins = {"router": router, "scheduler": scheduler, "monitor": monitor}
         self._protocols = protocols
@@ -378,6 +380,8 @@ class ControllerContextManager:
         self._msgclient = msgclient
         self._config = config
         self._rm = rm
+        self._reservation_table = reservation_table
+        self._long_lived_mgr = long_lived_mgr
 
     @property
     def config(self) -> Config:
@@ -465,3 +469,25 @@ class ControllerContextManager:
     @rm.setter
     def rm(self, rm: object):
         self._rm = rm
+
+    @property
+    def reservation_table(self) -> object:
+        if self._reservation_table is None:
+            from quantnet_controller.common.long_lived_manager import NodeReservationTable
+            self._reservation_table = NodeReservationTable()
+        return self._reservation_table
+
+    @reservation_table.setter
+    def reservation_table(self, table: object):
+        self._reservation_table = table
+
+    @property
+    def long_lived_mgr(self) -> object:
+        if self._long_lived_mgr is None:
+            from quantnet_controller.common.long_lived_manager import LongLivedExperimentManager
+            self._long_lived_mgr = LongLivedExperimentManager(self, self.reservation_table)
+        return self._long_lived_mgr
+
+    @long_lived_mgr.setter
+    def long_lived_mgr(self, mgr: object):
+        self._long_lived_mgr = mgr

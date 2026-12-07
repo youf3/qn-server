@@ -306,6 +306,20 @@ class RequestTranslator:
                 handle_result("error", f"Invalid path for experiment: {str(e)}")
             return Code.FAILED
 
+        # Enforce active long-lived experiment node reservations
+        reservation_table = getattr(self.context, "reservation_table", None)
+        if reservation_table is not None:
+            ok, reason = reservation_table.can_admit(
+                [str(a) for a in agents],
+                is_long_lived=False,
+                requester_exp_id=parameters.get("id"),
+            )
+            if not ok:
+                logger.warning(f"Experiment {parameters['id']} rejected: {reason}")
+                if handle_result:
+                    handle_result("error", reason)
+                return Code.RESOURCE_BUSY
+
         # Wait for all agents to be ready
         all_agents_ready = True
         for agent_id in agents:
@@ -438,23 +452,8 @@ class RequestTranslator:
 
         return start_time, slots_to_allocate
 
-    async def translate_request(self, exp_id, exp, exp_params, agent_ids, handle_result=None):
-        """
-        Translate a high‑level experiment request into tasks for each agent.
-
-        :param exp_id: Identifier of the experiment request.
-        :type exp_id: str
-        :param exp: Experiment definition object.
-        :type exp: Experiment
-        :param exp_params: Parameters to pass to each task.
-        :type exp_params: dict
-        :param agent_ids: List of agent identifiers.
-        :type agent_ids: list
-
-        :returns: ``0`` on success, non‑zero error code on failure.
-        :rtype: int
-        """
-
+    async def execute_single_burst(self, exp_id, exp, exp_params, agent_ids):
+        """Allocate slots, submit sequences, and collect results for one experiment run."""
         logger.info(f"translating request: {exp_id}")
         rpc_exp_params = []
         for k, v in exp_params.items():
@@ -524,21 +523,43 @@ class RequestTranslator:
                         f"status {result['status']['code']}"
                     )
 
-            # Store results directly without nesting - each agent's result is stored by agent_id
-            if handle_result:
-                for agent_result in agent_results:
-                    agent_id = agent_result.get("agentId")
-                    if agent_id:
-                        # Store each agent's result directly, avoiding nested "result" keys
-                        handle_result(agent_id, agent_result)
+            by_agent = {}
+            for agent_result in agent_results:
+                agent_id = agent_result.get("agentId")
+                if agent_id:
+                    by_agent[agent_id] = agent_result
 
             logger.info(f"Experiment completed with results from {len(agent_results)} agents")
-            return Code.OK
+            return Code.OK, by_agent, None
         except Exception as e:
             logger.error(f"Failed to handle timeslot allocation: {e}")
+            return Code.FAILED, {}, str(e)
+
+    async def translate_request(self, exp_id, exp, exp_params, agent_ids, handle_result=None):
+        """
+        Translate a high‑level experiment request into tasks for each agent.
+
+        :param exp_id: Identifier of the experiment request.
+        :type exp_id: str
+        :param exp: Experiment definition object.
+        :type exp: Experiment
+        :param exp_params: Parameters to pass to each task.
+        :type exp_params: dict
+        :param agent_ids: List of agent identifiers.
+        :type agent_ids: list
+
+        :returns: ``Code.OK`` on success, ``Code.FAILED`` on failure.
+        :rtype: Code
+        """
+        rc, by_agent, err = await self.execute_single_burst(exp_id, exp, exp_params, agent_ids)
+        if rc == Code.OK:
             if handle_result:
-                handle_result("error", str(e))
-            return Code.FAILED
+                for agent_id, agent_result in by_agent.items():
+                    handle_result(agent_id, agent_result)
+            return Code.OK
+        if handle_result:
+            handle_result("error", err)
+        return Code.FAILED
 
     async def submit(self, agent_id, param, timeout=30.0):
         """

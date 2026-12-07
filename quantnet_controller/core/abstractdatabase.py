@@ -12,6 +12,7 @@ class DBmodel():
     Blob = "Blob"
     LinkState = "LinkState"
     User = "User"
+    ExperimentTick = "ExperimentTick"
 
 # TODO: Make Async version of AbstractDatabase (AsyncAbstractDatabase) to support async database operations
 

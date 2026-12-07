@@ -62,6 +62,7 @@ class Config:
 
         grace_ms = self._resolve(None, "schedule_manager", "grace_period", 50)
         self.schmanager_grace_period = timedelta(milliseconds=int(grace_ms))
+        self.default_tick_ttl_sec = int(self._resolve(None, "long_lived", "default_tick_ttl_sec", 2592000))
 
         self.scheduler = self._resolve(None, "scheduling", "name", Constants.DEFAULT_SCHEDULER)
         self.router = self._resolve(None, "routing", "name", Constants.DEFAULT_ROUTER)

@@ -20,6 +20,7 @@ from quantnet_controller.core.managers import ResourceManager, ControllerContext
 from quantnet_controller.common.plugin import SchedulingPlugin, RoutingPlugin, MonitoringPlugin, ProtocolPlugin
 from quantnet_controller.common.config import Config
 from quantnet_controller.common.constants import Constants
+from quantnet_controller.common.long_lived_manager import LongLivedExperimentManager, NodeReservationTable
 from quantnet_mq.schema.models import Schema
 
 
@@ -43,6 +44,8 @@ class QuantnetServer:
         self.ctx.rpcclient = RPCClient(
             config.rpc_client_name, topic="rpc/server", host=config.mq_broker_host, port=config.mq_broker_port
         )
+        self.ctx.reservation_table = NodeReservationTable()
+        self.ctx.long_lived_mgr = LongLivedExperimentManager(self.ctx, self.ctx.reservation_table)
 
     def load_schema(self, path):
         if path:
@@ -198,6 +201,9 @@ class QuantnetServer:
         # Start all single-instance plugins
         _start_plugins()
 
+        # Recover any active or paused long-lived experiments from DB
+        await self.ctx.long_lived_mgr.recover_on_startup()
+
     async def main_loop(self) -> None:
         counter = 0
         should_exit = self.should_exit
@@ -210,6 +216,8 @@ class QuantnetServer:
     async def shutdown(self) -> None:
         logger.info("Shutting down")
 
+        if getattr(self.ctx, "long_lived_mgr", None) is not None:
+            await self.ctx.long_lived_mgr.shutdown()
         await self.ctx.rpcserver.stop()
         await self.ctx.msgserver.stop()
 

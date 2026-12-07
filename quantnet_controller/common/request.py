@@ -32,6 +32,7 @@ class RequestParameter:
     exp_name: Optional[str] = None
     path: Optional[List[str]] = field(default_factory=list)
     exp_params: Optional[Dict[str, Any]] = field(default_factory=dict)
+    schedule: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -52,6 +53,7 @@ class Request:
     status: Status = field(init=False)  # Use Status from quantnet_mq
     result: Dict[str, Any] = field(default_factory=dict, init=False)
     error: Optional[str] = field(default=None, init=False)
+    long_lived_state: Optional[Dict[str, Any]] = field(default=None, init=False)
 
     def __post_init__(self):
         """Initialize auto-generated fields after dataclass init."""
@@ -317,7 +319,7 @@ class RequestManager:
         """
         request = Request(
             request_type=self.request_type,
-            parameters=asdict(parameters),
+            parameters=asdict(parameters) if parameters is not None else {},
             rid=rid,
             owner=owner,
         )
@@ -378,6 +380,7 @@ class RequestManager:
 
                 req.result = record["result"] if include_result else {}
                 req.error = record.get("error")
+                req.long_lived_state = record.get("long_lived_state")
                 req.created_at = record["created_at"]
                 req.updated_at = record["updated_at"]
 
@@ -432,6 +435,7 @@ class RequestManager:
 
                 request.result = record.get("result", {})
                 request.error = record.get("error")
+                request.long_lived_state = record.get("long_lived_state")
                 request.created_at = record["created_at"]
                 request.updated_at = record["updated_at"]
 
@@ -481,6 +485,34 @@ class RequestManager:
         except Exception as pub_err:
             logger.warning(f"Failed to publish request update for {request.id}: {pub_err}")
 
+    def _extract_schedule(self, request) -> Optional[Dict[str, Any]]:
+        sched = request.parameters.get("schedule") if isinstance(request.parameters, dict) else None
+        if isinstance(sched, dict) and sched:
+            return sched
+        if hasattr(sched, "serialize"):
+            return json.loads(sched.serialize())
+        payload = getattr(request, "payload", None)
+        if payload is not None:
+            inner = getattr(payload, "payload", payload)
+            cand = getattr(inner, "schedule", None)
+            if cand is None:
+                params = getattr(inner, "parameters", None)
+                cand = getattr(params, "schedule", None) if params is not None else None
+            if cand is not None:
+                if hasattr(cand, "serialize"):
+                    return json.loads(cand.serialize())
+                if isinstance(cand, dict) and cand:
+                    return cand
+        return None
+
+    async def _execute_long_lived(self, request, schedule):
+        mgr = getattr(self.ctx, "long_lived_mgr", None)
+        if mgr is None or self.translator is None:
+            request.update_status(Code.FAILED, "Long-lived manager unavailable")
+            self.db_handler.upsert({"id": request.id}, request.to_dict())
+            return Code.FAILED
+        return await mgr.start_experiment(request, self.translator, schedule)
+
     async def noSchedule(self, request, blocking=True):
         """
         Execute a request immediately without placing it on the queue.
@@ -494,6 +526,12 @@ class RequestManager:
         :returns: Execution result code
         :rtype: Code
         """
+        schedule = self._extract_schedule(request)
+        if schedule is not None and self.request_type == RequestType.EXPERIMENT:
+            if blocking:
+                return await self._execute_long_lived(request, schedule)
+            return self._execute_long_lived(request, schedule)
+
         request.update_status(Code.RUNNING)
         self.db_handler.upsert({"id": request.id}, request.to_dict())
 
@@ -517,6 +555,12 @@ class RequestManager:
         :returns: ``Code`` on blocking execution, otherwise an ``asyncio.Task`` instance
         :rtype: Code | asyncio.Task
         """
+        schedule = self._extract_schedule(request)
+        if schedule is not None and self.request_type == RequestType.EXPERIMENT:
+            if blocking:
+                return await self._execute_long_lived(request, schedule)
+            return asyncio.create_task(self._execute_long_lived(request, schedule))
+
         request.update_status(Code.QUEUED)
         self.db_handler.upsert({"id": request.id}, request.to_dict())
         await self._request_queue.put(request)
@@ -596,10 +640,15 @@ class RequestManager:
             # Normalize return value to Code
             rc = self._normalize_return_code(rc)
 
-            if rc != Code.OK:
-                request.update_status(Code.FAILED, f"Execution failed with code {rc}")
-            else:
+            if rc == Code.OK:
                 request.update_status(Code.OK)
+            elif rc in (Code.RESOURCE_BUSY, Code.INVALID_ARGUMENT, Code.PAUSED, Code.CANCELLED):
+                err_msg = None
+                if isinstance(request.result, dict):
+                    err_msg = request.result.get("error")
+                request.update_status(rc, err_msg or f"Execution stopped with code {rc.name}")
+            else:
+                request.update_status(Code.FAILED, f"Execution failed with code {rc}")
 
             self.db_handler.upsert({"id": request.id}, request.to_dict())
             await self._publish_request_update(request)

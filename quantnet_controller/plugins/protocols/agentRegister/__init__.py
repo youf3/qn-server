@@ -44,6 +44,9 @@ class RegisterProtocol(ProtocolPlugin):
         rc = 0
         try:
             await self.ctx.scheduler.schedule(self._rm.handle_register, request)
+            if getattr(self.ctx, "long_lived_mgr", None) is not None:
+                sysid = str(request.payload.systemSettings.ID)
+                await self.ctx.long_lived_mgr.on_agent_registered(sysid)
         except Exception as e:
             rc = 6
             return agentRegisterResponse(status=responseStatus(code=rc, value=Code(rc).name, reason=str(e)))
