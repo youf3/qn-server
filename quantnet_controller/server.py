@@ -41,7 +41,9 @@ class QuantnetServer:
 
         # Setup RPC client
         self.ctx.rpcclient = RPCClient(
-            config.rpc_client_name, topic="rpc/server", host=config.mq_broker_host, port=config.mq_broker_port
+            config.rpc_client_name,
+            topic="rpc/server",
+            **config.mq_connection_kwargs(),
         )
 
     def load_schema(self, path):
@@ -163,22 +165,20 @@ class QuantnetServer:
 
         """Create and startup services of all modules"""
         # Create Msg Server
+        mq_kwargs = self.ctx.config.mq_connection_kwargs()
         self.ctx.msgserver = MsgServer(
             f"msgserver-{Constants.INSTANCE_UUID}",
-            host=self.ctx.config.mq_broker_host,
-            port=self.ctx.config.mq_broker_port,
+            **mq_kwargs,
         )
         self.ctx.msgclient = MsgClient(
             f"msgclient-{Constants.INSTANCE_UUID}",
-            host=self.ctx.config.mq_broker_host,
-            port=self.ctx.config.mq_broker_port,
+            **mq_kwargs,
         )
         # Create RPC server
         self.ctx.rpcserver = RPCServer(
             f"rpcserver-{Constants.INSTANCE_UUID}",
             topic=self.ctx.config.rpc_server_topic,
-            host=self.ctx.config.mq_broker_host,
-            port=self.ctx.config.mq_broker_port,
+            **mq_kwargs,
         )
 
         # Load any external schema (potentially needed for plugins below)

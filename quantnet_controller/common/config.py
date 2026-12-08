@@ -11,6 +11,27 @@ except ImportError:
 log = logging.getLogger(__name__)
 
 
+def _safe_env_defaults() -> dict:
+    """Return case-insensitively deduplicated env vars with % escaped for ConfigParser."""
+    seen = set()
+    defaults = {}
+    for k, v in os.environ.items():
+        lk = k.lower()
+        if lk in seen:
+            continue
+        seen.add(lk)
+        defaults[k] = v.replace("%", "%%")
+    return defaults
+
+
+def _parse_bool(val, default=False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
 def find_config_file(cli_config_file=None):
     if cli_config_file:
         if not os.path.exists(cli_config_file):
@@ -45,12 +66,22 @@ class Config:
     ):
         self.config_file = find_config_file(config_file)
 
-        self._parser = ConfigParser.ConfigParser(os.environ)
+        self._parser = ConfigParser.ConfigParser(_safe_env_defaults())
         if self.config_file:
             self._parser.read(self.config_file)
 
-        self.mq_broker_host = self._resolve(mq_broker_host, "mq", "host", "127.0.0.1")
-        self.mq_broker_port = self._resolve(mq_broker_port, "mq", "port", "1883")
+        self.mq_broker_host = str(self._resolve_env(mq_broker_host, "QNCP_MQ_HOST", "mq", "host", "127.0.0.1"))
+        self.mq_broker_port = int(self._resolve_env(mq_broker_port, "QNCP_MQ_PORT", "mq", "port", "1883"))
+        self.mq_username = str(self._resolve_env(None, "QNCP_MQ_USERNAME", "mq", "username", ""))
+        self.mq_password = str(self._resolve_env(None, "QNCP_MQ_PASSWORD", "mq", "password", ""))
+        self.mq_tls = _parse_bool(self._resolve_env(None, "QNCP_MQ_TLS", "mq", "tls", False), default=False)
+        self.mq_ca_certs = self._resolve_env(None, "QNCP_MQ_CA_CERTS", "mq", "ca_certs", None) or None
+        self.mq_certfile = self._resolve_env(None, "QNCP_MQ_CERTFILE", "mq", "certfile", None) or None
+        self.mq_keyfile = self._resolve_env(None, "QNCP_MQ_KEYFILE", "mq", "keyfile", None) or None
+        self.mq_tls_insecure = _parse_bool(
+            self._resolve_env(None, "QNCP_MQ_TLS_INSECURE", "mq", "tls_insecure", False),
+            default=False,
+        )
         self.mq_mongo_host = self._resolve(mq_mongo_host, "mq", "mongo_host", "127.0.0.1")
         self.mq_mongo_port = self._resolve(mq_mongo_port, "mq", "mongo_port", "27017")
 
@@ -83,12 +114,38 @@ class Config:
         except (ConfigParser.NoOptionError, ConfigParser.NoSectionError):
             return default
 
+    def _resolve_env(self, cli_val, env_key, section, option, default):
+        if cli_val is not None:
+            return cli_val
+        env_val = os.environ.get(env_key)
+        if env_val is not None and env_val != "":
+            return env_val
+        return self._resolve(None, section, option, default)
+
+    def mq_connection_kwargs(self) -> dict:
+        return {
+            "host": self.mq_broker_host,
+            "port": int(self.mq_broker_port),
+            "username": self.mq_username,
+            "password": self.mq_password,
+            "tls": self.mq_tls,
+            "ca_certs": self.mq_ca_certs,
+            "certfile": self.mq_certfile,
+            "keyfile": self.mq_keyfile,
+            "tls_insecure": self.mq_tls_insecure,
+        }
+
     def get(self, section, option, default=None, **kwargs):
+        if section == "database" and option == "default":
+            env_uri = os.environ.get("QNCP_MONGO_URI")
+            if env_uri:
+                return env_uri
         return self._resolve(None, section, option, default)
 
     def set(self, section, option, value):
         if not self._parser.has_section(section):
             self._parser.add_section(section)
         self._parser.set(section, option, str(value))
+
 
 global_config = Config()
