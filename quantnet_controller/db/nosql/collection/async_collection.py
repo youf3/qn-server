@@ -2,16 +2,20 @@
 Async Collection — mirrors Collection using AsyncDBLayer (pymongo native async).
 """
 
+import asyncio
 from functools import wraps
 from quantnet_controller.db.nosql.async_db import AsyncDBLoader
 
 _ASYNC_DATABASE = None
+_ASYNC_LOOP_ID = None
 _ASYNC_COLLECTION_CONFIG = None
 
 
 def init_async_collection_config(config):
-    global _ASYNC_COLLECTION_CONFIG
+    global _ASYNC_COLLECTION_CONFIG, _ASYNC_DATABASE, _ASYNC_LOOP_ID
     _ASYNC_COLLECTION_CONFIG = config
+    _ASYNC_DATABASE = None
+    _ASYNC_LOOP_ID = None
 
 
 class AsyncCollection:
@@ -28,9 +32,11 @@ class AsyncCollection:
         @wraps(func)
         async def wrapper(self, *args, **kwargs):
             key = AsyncCollection._keyname
-            global _ASYNC_DATABASE
-            if _ASYNC_DATABASE is None:
+            global _ASYNC_DATABASE, _ASYNC_LOOP_ID
+            cur_loop_id = id(asyncio.get_running_loop())
+            if _ASYNC_DATABASE is None or _ASYNC_LOOP_ID != cur_loop_id:
                 _ASYNC_DATABASE = AsyncDBLoader(config=_ASYNC_COLLECTION_CONFIG)
+                _ASYNC_LOOP_ID = cur_loop_id
             layer = await _ASYNC_DATABASE.get_db_layer(
                 self._collection_name, key,
                 capped=self._capped, history=self._history, size=self._size,
@@ -40,13 +46,15 @@ class AsyncCollection:
 
     @async_layer
     async def add(self, data, layer=None, **kwargs):
-        if not isinstance(data, dict):
-            raise Exception(f"Type error: {data} is not dict")
+        if not isinstance(data, (dict, list)):
+            raise Exception(f"Type error: {data} is not dict or list")
+        if isinstance(data, list) and not data:
+            return []
         result = await layer.insert(data)
         if isinstance(result, list):
             if len(result) == 1 and result[0].upserted_id:
                 return data
-            return None
+            return data if isinstance(data, list) else None
         # InsertManyResult
         return data if result.inserted_ids else None
 

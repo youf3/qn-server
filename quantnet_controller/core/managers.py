@@ -2,6 +2,8 @@
 Resource Manager
 """
 
+import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
 import os
@@ -382,6 +384,22 @@ class ControllerContextManager:
         self._rm = rm
         self._reservation_table = reservation_table
         self._long_lived_mgr = long_lived_mgr
+        self._agent_alloc_locks = {}
+
+    @asynccontextmanager
+    async def get_agent_alloc_locks(self, node_ids):
+        """Acquire per-agent allocation locks in sorted order to serialize cross-plugin slot allocation."""
+        unique_ids = sorted({str(n) for n in (node_ids or [])})
+        locks = [self._agent_alloc_locks.setdefault(nid, asyncio.Lock()) for nid in unique_ids]
+        acquired = []
+        try:
+            for lock in locks:
+                await lock.acquire()
+                acquired.append(lock)
+            yield
+        finally:
+            for lock in reversed(acquired):
+                lock.release()
 
     @property
     def config(self) -> Config:

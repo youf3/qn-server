@@ -68,7 +68,9 @@ def make_fast_calibration_task_file(temp_files: list) -> str:
         "Name": "LL Periodic Calibration",
         "Purpose": "Fast periodic local calibration for long-lived regression (6s period, 1s duration)",
         "Derived_parameters": [],
-        "Periodicity": 6,
+        "Periodicity": 7,
+        "Early_shift_sec": 2,
+        "Max_delay_sec": 2,
         "Dependency": None,
         "Status_check": None,
         "Lightweight_calibration": None,
@@ -126,6 +128,12 @@ def make_local_agent_cfg(workspace: str, template_cfg_path: str, cal_task_path: 
     return tmp.name
 
 
+def _clean_env() -> dict:
+    """Strip proxy env vars so ConfigParser(os.environ) never raises DuplicateOptionError."""
+    blocked = {"http_proxy", "https_proxy", "no_proxy", "all_proxy"}
+    return {k: v for k, v in os.environ.items() if k.lower() not in blocked}
+
+
 def start_controller(log_files: list):
     log_file = tempfile.NamedTemporaryFile(prefix="ctrl_ll_", suffix=".log", delete=False)
     log_file.close()
@@ -146,7 +154,7 @@ def start_controller(log_files: list):
         os.path.join(WORKSPACE, "qn-plugins", "plugins", "schema"),
     ]
     with open(log_file.name, "w") as f:
-        return subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT)
+        return subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=_clean_env())
 
 
 def start_agent(agent_id: str, node_config: str, cal_task_path: str, log_files: list, temp_files: list):
@@ -178,7 +186,7 @@ def start_agent(agent_id: str, node_config: str, cal_task_path: str, log_files: 
         os.path.join(WORKSPACE, "qn-plugins", "plugins", "schema"),
     ]
     with open(log_file.name, "w") as f:
-        return subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT)
+        return subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=_clean_env())
 
 
 def terminate_procs(procs):
@@ -306,6 +314,7 @@ async def main():
     clear_db()
     procs = []
     agent_procs = []
+    agent_map = {}
     ctrl_proc = None
     log_files = []
     temp_files = []
@@ -326,6 +335,7 @@ async def main():
     rpc.set_handler("experiment.pause", None, "quantnet_mq.schema.models.experimentControl")
     rpc.set_handler("experiment.resume", None, "quantnet_mq.schema.models.experimentControl")
     rpc.set_handler("experiment.cancel", None, "quantnet_mq.schema.models.experimentControl")
+    rpc.set_handler("experiment.getState", None, "quantnet_mq.schema.models.experiment.getState")
     rpc.set_handler("experiment.get_ticks", None, "quantnet_mq.schema.models.experimentControl")
 
     async def on_monitor(msg):
@@ -359,6 +369,7 @@ async def main():
         for agent_id, cfg_file in AGENTS.items():
             ap = start_agent(agent_id, os.path.join(topo_dir, cfg_file), cal_task_path, log_files, temp_files)
             agent_procs.append(ap)
+            agent_map[agent_id] = ap
             procs.append(ap)
             await asyncio.sleep(0.5)
 
@@ -367,6 +378,30 @@ async def main():
 
         await rpc.start()
         await msgserver.start()
+
+        # ------------------------------------------------------------------
+        # 0. Up-front mutual-gap & Policy 1b admission rejections
+        # ------------------------------------------------------------------
+        too_long_seq = {
+            "nodes": ["LBNL-Q"],
+            "expType": "shared_monitor",
+            "sequenceDurationSec": 6.5,
+            "schedule": {"duration_sec": 20, "interval_sec": 10},
+        }
+        rej_seq = json.loads(await rpc.call("longlivedRequest", too_long_seq, timeout=15.0))
+        assert rej_seq["status"]["code"] == Code.RESOURCE_BUSY.value, rej_seq
+        assert "exceeds available" in (rej_seq["status"].get("message") or ""), rej_seq
+
+        tight_gap_req = {
+            "nodes": ["LBNL-Q"],
+            "expType": "shared_monitor",
+            "sequenceDurationSec": 1.5,
+            "schedule": {"duration_sec": 20, "interval_sec": 2.0},
+        }
+        rej_gap = json.loads(await rpc.call("longlivedRequest", tight_gap_req, timeout=15.0))
+        assert rej_gap["status"]["code"] == Code.RESOURCE_BUSY.value, rej_gap
+        assert "inter-tick gap" in (rej_gap["status"].get("message") or ""), rej_gap
+        results["0_mutual_gap_upfront_reject"] = "OK"
 
         # ------------------------------------------------------------------
         # 1. Launch TWO different long-lived experiment types concurrently:
@@ -487,6 +522,14 @@ async def main():
         )
         assert spg_conc["status"]["code"] == Code.OK.value, f"Concurrent SPG should be allowed: {spg_conc}"
 
+        # Oversized incoming short SPG exceeding 1.9s inter-tick gap must fail fast
+        spg_too_wide = json.loads(
+            await rpc.call("spgRequest", {"nodes": ["LBNL-Q", "UCB-Q"], "rate": 10, "duration": 5}, timeout=15.0)
+        )
+        assert spg_too_wide["status"]["code"] == Code.RESOURCE_BUSY.value, (
+            f"Expected RESOURCE_BUSY for 5s SPG during 1.9s gap, got {spg_too_wide}"
+        )
+
         await run_pingpong(rpc, ["LBNL-Q", "UCB-Q", "LBNL-BSM"])
         await submit_simple_agent_exp(rpc, ["LBNL-Q"], expect_busy=False)
 
@@ -571,12 +614,53 @@ async def main():
         )
         assert egp_busy["status"]["code"] == Code.RESOURCE_BUSY.value, egp_busy
 
-        p_resp = json.loads(await rpc.call("longlivedQuery", {"rid": egp_rid, "action": "pause"}, timeout=10.0))
+        ag_run = json.loads(await rpc.call("experiment.getState", {"exp_id": egp_rid}, topic="rpc/LBNL-Q", timeout=5.0))
+        assert ag_run["status"]["code"] == Code.OK.value and ag_run["state"].get("paused") is False, ag_run
+        ag_sum = json.loads(await rpc.call("experiment.getState", {}, topic="rpc/LBNL-Q", timeout=5.0))
+        assert ag_sum["status"]["code"] == Code.OK.value and egp_rid in ag_sum["state"].get("active_long_lived", []), (
+            ag_sum
+        )
+
+        p_resp = json.loads(
+            await rpc.call("longlivedQuery", {"rid": egp_rid, "action": "pause", "yield_nodes": False}, timeout=10.0)
+        )
         assert p_resp["status"]["code"] == Code.PAUSED.value, p_resp
+        ag_pause = json.loads(
+            await rpc.call("experiment.getState", {"exp_id": egp_rid}, topic="rpc/LBNL-Q", timeout=5.0)
+        )
+        assert ag_pause["status"]["code"] == Code.OK.value and ag_pause["state"].get("paused") is True, ag_pause
+        pre_p_last_seq = (
+            json.loads(await rpc.call("longlivedQuery", {"rid": egp_rid, "action": "status"}, timeout=10.0))
+            .get("summary") or {}
+        ).get("last_seq", -1)
+        await asyncio.sleep(2.2)
+        during_p = json.loads(await rpc.call("longlivedQuery", {"rid": egp_rid, "action": "status"}, timeout=10.0))
+        assert (during_p.get("summary") or {}).get("ticks_failed", 0) == 0, during_p
+        assert (during_p.get("summary") or {}).get("last_seq", -1) == pre_p_last_seq, (
+            f"Paused experiment advanced sequence unexpectedly: {during_p}"
+        )
+        # Re-pause with yield_nodes=True and verify short EGP can pass through transiently
+        py_resp = json.loads(
+            await rpc.call("longlivedQuery", {"rid": egp_rid, "action": "pause", "yield_nodes": True}, timeout=10.0)
+        )
+        assert py_resp["status"]["code"] == Code.PAUSED.value, py_resp
+        yielded_egp = json.loads(
+            await rpc.call(
+                "egpRequest",
+                {"source": "LBNL-Q", "destination": "UCB-Q", "pairs": 1, "bellState": "∣Φ+⟩", "fidelity": 0.9},
+                timeout=30.0,
+            )
+        )
+        assert yielded_egp["status"]["code"] == Code.OK.value, f"Expected EGP pass-through while yielded: {yielded_egp}"
+
         r_resp = json.loads(await rpc.call("longlivedQuery", {"rid": egp_rid, "action": "resume"}, timeout=10.0))
         assert r_resp["status"]["code"] == Code.RUNNING.value, r_resp
         c_resp = json.loads(await rpc.call("longlivedQuery", {"rid": egp_rid, "action": "cancel"}, timeout=10.0))
         assert c_resp["status"]["code"] == Code.CANCELLED.value, c_resp
+        ag_gone = json.loads(
+            await rpc.call("experiment.getState", {"exp_id": egp_rid}, topic="rpc/LBNL-Q", timeout=5.0)
+        )
+        assert ag_gone["status"]["code"] == Code.NOT_FOUND.value, ag_gone
 
         free_egp = json.loads(
             await rpc.call(
@@ -587,6 +671,53 @@ async def main():
         )
         assert free_egp["status"]["code"] == Code.OK.value, free_egp
         results["5_multinode_burst_controls"] = "OK"
+
+        # ------------------------------------------------------------------
+        # 5b. max_iterations across pause/resume auto-completion & inactive cancel
+        # ------------------------------------------------------------------
+        mi_resp = json.loads(
+            await rpc.call(
+                "longlivedRequest",
+                {
+                    "nodes": ["LBNL-Q"],
+                    "expType": "shared_monitor",
+                    "schedule": {
+                        "duration_sec": 30,
+                        "interval_sec": 1.5,
+                        "max_iterations": 3,
+                        "on_out_of_spec": "continue",
+                    },
+                },
+                timeout=15.0,
+            )
+        )
+        assert mi_resp["status"]["code"] == Code.RUNNING.value, mi_resp
+        mi_rid = mi_resp["rid"]
+        await wait_for_ticks(rpc, mi_rid, min_completed=1, timeout=10.0)
+
+        mi_p = json.loads(await rpc.call("experiment.pause", {"exp_id": mi_rid, "yield_nodes": True}, timeout=10.0))
+        assert mi_p["status"]["code"] == Code.PAUSED.value, mi_p
+        await asyncio.sleep(3.2)
+
+        mi_r = json.loads(await rpc.call("experiment.resume", {"exp_id": mi_rid}, timeout=10.0))
+        assert mi_r["status"]["code"] == Code.RUNNING.value, mi_r
+
+        mi_done = False
+        mi_st = {}
+        for _ in range(24):
+            await asyncio.sleep(0.5)
+            mi_st = json.loads(await rpc.call("longlivedQuery", {"rid": mi_rid, "action": "status"}, timeout=10.0))
+            if (
+                mi_st["status"]["code"] == Code.OK.value
+                and (mi_st.get("summary") or {}).get("ticks_completed") == 3
+            ):
+                mi_done = True
+                break
+        assert mi_done, f"max_iterations=3 did not auto-complete cleanly after pause/resume: {mi_st}"
+
+        mi_c = json.loads(await rpc.call("experiment.cancel", {"exp_id": mi_rid}, timeout=10.0))
+        assert mi_c["status"]["code"] == Code.INVALID_ARGUMENT.value, mi_c
+        results["5b_max_iter_pause_resume_completion"] = "OK"
 
         # ------------------------------------------------------------------
         # 6. Multi-node continuous_resident BSM + controller restart recovery
@@ -628,6 +759,71 @@ async def main():
         cancel_bsm = json.loads(await rpc.call("experiment.cancel", {"exp_id": bsm_rid}, timeout=10.0))
         assert cancel_bsm["status"]["code"] == Code.CANCELLED.value, cancel_bsm
         results["6_resident_bsm_recovery"] = "OK"
+
+        # ------------------------------------------------------------------
+        # 6b. Single-agent restart & grid-aligned re-attach on multi-node entanglement
+        # ------------------------------------------------------------------
+        re_resp = json.loads(
+            await rpc.call(
+                "longlivedRequest",
+                {
+                    "nodes": ["LBNL-Q", "UCB-Q"],
+                    "expType": "entanglement",
+                    "pairs": 1,
+                    "bellState": "∣Φ+⟩",
+                    "fidelity": 0.9,
+                    "schedule": {"duration_sec": 45, "interval_sec": 2.0, "on_out_of_spec": "pause"},
+                },
+                timeout=20.0,
+            )
+        )
+        assert re_resp["status"]["code"] in (Code.RUNNING.value, Code.PAUSED.value), re_resp
+        re_rid = re_resp["rid"]
+        pre_re_ticks = await wait_for_ticks(rpc, re_rid, min_completed=1, timeout=15.0)
+        pre_re_seq = int((pre_re_ticks.get("summary") or {}).get("last_seq", -1))
+        pre_re_pairs = int((pre_re_ticks.get("summary") or {}).get("total_bell_pairs", 0))
+        assert pre_re_seq >= 0 and pre_re_pairs > 0, pre_re_ticks
+
+        log.info("Stopping UCB-Q to test single-agent crash & grid-aligned re-attach recovery...")
+        ucb_proc = agent_map.pop("UCB-Q")
+        terminate_procs([ucb_proc])
+        if ucb_proc in procs:
+            procs.remove(ucb_proc)
+
+        auto_paused = False
+        for _ in range(16):
+            await asyncio.sleep(0.5)
+            st = json.loads(await rpc.call("longlivedQuery", {"rid": re_rid, "action": "status"}, timeout=10.0))
+            if st["status"]["code"] == Code.PAUSED.value:
+                auto_paused = True
+                break
+        assert auto_paused, "Multi-node experiment did not auto-pause when UCB-Q stopped"
+
+        ucb_new = start_agent(
+            "UCB-Q", os.path.join(topo_dir, AGENTS["UCB-Q"]), cal_task_path, log_files, temp_files
+        )
+        agent_map["UCB-Q"] = ucb_new
+        procs.append(ucb_new)
+
+        reattached_ok = False
+        post_re_st = {}
+        for _ in range(44):
+            await asyncio.sleep(0.5)
+            post_re_st = json.loads(
+                await rpc.call("longlivedQuery", {"rid": re_rid, "action": "status"}, timeout=10.0)
+            )
+            post_sum = post_re_st.get("summary") or {}
+            if (
+                post_re_st["status"]["code"] == Code.RUNNING.value
+                and int(post_sum.get("last_seq", -1)) > pre_re_seq
+                and int(post_sum.get("total_bell_pairs", 0)) > pre_re_pairs
+            ):
+                reattached_ok = True
+                break
+        assert reattached_ok, f"Single-agent UCB-Q restart did not resume & advance ticks: {post_re_st}"
+        c_re = json.loads(await rpc.call("experiment.cancel", {"exp_id": re_rid}, timeout=10.0))
+        assert c_re["status"]["code"] == Code.CANCELLED.value, c_re
+        results["6b_single_agent_restart_multinode_recovery"] = "OK"
 
         # ------------------------------------------------------------------
         # 7. Log cleanliness check

@@ -280,6 +280,9 @@ class AsyncAbstractDatabase:
         async def exist(self, id, **kwargs) -> bool:
             return await self._db.exist(self._model, id, **kwargs)
 
+        async def count(self, **kwargs) -> int:
+            return await self._db.count(self._model, **kwargs)
+
         async def drop(self, **kwargs) -> None:
             return await self._db.drop(self._model, **kwargs)
 
@@ -321,6 +324,11 @@ class AsyncAbstractDatabase:
     @async_broker
     async def exist(model, id, broker: AsyncBroker, **kwargs):
         return await broker.exist(model, id, **kwargs)
+
+    @staticmethod
+    @async_broker
+    async def count(model, broker: AsyncBroker, **kwargs):
+        return await broker.count(model, **kwargs)
 
     @staticmethod
     @async_broker

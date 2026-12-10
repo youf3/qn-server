@@ -60,7 +60,7 @@ class Config:
 
         self.exp_def_path = self._resolve(None, "experiment_definition", "path", Constants.DEFAULT_EXP_DEFS)
 
-        grace_ms = self._resolve(None, "schedule_manager", "grace_period", 50)
+        grace_ms = self._resolve(None, "schedule_manager", "grace_period", 500)
         self.schmanager_grace_period = timedelta(milliseconds=int(grace_ms))
         self.default_tick_ttl_sec = int(self._resolve(None, "long_lived", "default_tick_ttl_sec", 2592000))
 

@@ -16,8 +16,9 @@ __ASYNC_BROKER_CONFIG = None
 
 
 def init_async_broker_config(config):
-    global __ASYNC_BROKER_CONFIG
+    global __ASYNC_BROKER, __ASYNC_BROKER_CONFIG
     __ASYNC_BROKER_CONFIG = config
+    __ASYNC_BROKER = None
 
 
 class AsyncBroker(object, metaclass=abc.ABCMeta):
@@ -44,6 +45,9 @@ class AsyncBroker(object, metaclass=abc.ABCMeta):
 
     async def exist(self, model, id, **kwargs):
         return await self._get_hndl(model).exist(id, **kwargs)
+
+    async def count(self, model, **kwargs):
+        return await self._get_hndl(model).count(**kwargs)
 
     async def drop(self, model, **kwargs):
         return await self._get_hndl(model).drop(**kwargs)

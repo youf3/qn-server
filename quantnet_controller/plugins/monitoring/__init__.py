@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from datetime import datetime, timezone
@@ -68,6 +69,9 @@ class Monitor(MonitoringPlugin):
                     await self._node_db.update(
                         {"systemSettings.ID": str(obj.rid)}, "last_seen", time.time()
                     )
+                mgr = getattr(self._context, "long_lived_mgr", None)
+                if mgr is not None and hasattr(mgr, "on_health_event"):
+                    asyncio.create_task(mgr.on_health_event("agentState", str(obj.rid), state_val))
                 logger.info(f"{obj.rid} {obj.eventType} is updated : {obj.as_dict()}")
             elif obj.eventType == "linkStateUpdate":
                 self._handle_link_state_update(obj)
@@ -156,6 +160,11 @@ class Monitor(MonitoringPlugin):
                             self._context.router.refresh()
                         except Exception as e:
                             logger.debug("Could not notify router of topology change: %s", e)
+                    mgr = getattr(self._context, "long_lived_mgr", None)
+                    if mgr is not None and hasattr(mgr, "on_health_event"):
+                        asyncio.create_task(
+                            mgr.on_health_event("linkStateUpdate", src_cid, state, dst_cid=dst_cid)
+                        )
         except Exception as e:
             logger.warning("Could not update link state in DB: %s", e)
 

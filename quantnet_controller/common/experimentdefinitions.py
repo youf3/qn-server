@@ -119,6 +119,9 @@ class Experiment(metaclass=ABCMeta):
             summary["ticks_failed"] += 1
 
         summary["last_seq"] = seq
+        offset_ms = tick_doc.get("slot_offset_ms")
+        if isinstance(offset_ms, (int, float)) and not isinstance(offset_ms, bool):
+            summary["max_slot_offset_ms"] = max(float(summary.get("max_slot_offset_ms", 0.0)), float(offset_ms))
         if ts is not None:
             if "first_tick_ts" not in summary:
                 summary["first_tick_ts"] = ts

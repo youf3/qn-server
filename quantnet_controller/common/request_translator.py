@@ -2,6 +2,7 @@ import logging
 import json
 import time
 import asyncio
+from contextlib import nullcontext
 import importlib
 import inspect
 from datetime import datetime, timezone, timedelta
@@ -15,6 +16,59 @@ from quantnet_mq import Code
 from quantnet_mq.schema.models import Parameter
 
 logger = logging.getLogger(__name__)
+
+
+def extract_exp_params(raw_params, payload_data=None, exp_def=None) -> dict:
+    """Merge RequestParameter.exp_params and primitive payload fields into one flat dict."""
+    exp_params = dict(raw_params or {})
+    if payload_data is not None:
+        raw_payload = getattr(payload_data, "payload", payload_data)
+        if hasattr(raw_payload, "serialize"):
+            try:
+                raw_payload = json.loads(raw_payload.serialize())
+            except Exception:
+                raw_payload = {}
+        elif hasattr(raw_payload, "as_dict"):
+            try:
+                raw_payload = raw_payload.as_dict()
+            except Exception:
+                raw_payload = {}
+        if isinstance(raw_payload, dict):
+            for k, v in raw_payload.items():
+                if k in ("schedule", "id", "cmd"):
+                    continue
+                if isinstance(v, (str, int, float)) and not isinstance(v, bool):
+                    exp_params.setdefault(k, v)
+    exp_type = getattr(exp_def, "exp_type", None) if exp_def is not None else None
+    if exp_type and "exp_type" not in exp_params:
+        exp_params["exp_type"] = exp_type
+    return exp_params
+
+
+def to_rpc_params(exp_params: dict, *, as_models: bool = False) -> list:
+    """Convert primitive experiment parameters into RPC parameter dicts or models."""
+    items = []
+    for k, v in (exp_params or {}).items():
+        if isinstance(v, (str, int, float)) and not isinstance(v, bool):
+            items.append(Parameter(name=str(k), value=v) if as_models else {"name": str(k), "value": v})
+    return items
+
+
+def find_common_slot_offset(agent_ids: list, availabilities: dict, req_slots: int) -> int:
+    """Return earliest 0-based index with >= req_slots contiguous '1' bits across *agent_ids*, or -1."""
+    lengths = [len(availabilities[aid]) for aid in agent_ids if aid in availabilities and availabilities[aid]]
+    if not lengths:
+        return 0
+    horizon = min(lengths)
+    need = max(1, int(req_slots))
+    if horizon < need:
+        return -1
+    common = bitarray("1" * horizon)
+    for aid in agent_ids:
+        bs = availabilities.get(aid)
+        if bs is not None:
+            common &= bitarray(bs[:horizon])
+    return common.find(bitarray("1" * need))
 
 
 def _validate_agent_requirements(exp_def, available_nodes, heartbeat_timeout=None):
@@ -257,8 +311,6 @@ class RequestTranslator:
         status = self.context.rm.get_node_state(agent_id)
         return status["value"] == "IN_SPEC" if status else False
 
-
-
     async def start_experiment(self, parameters, handle_result=None):
         """
         Start experiment processing.
@@ -306,12 +358,26 @@ class RequestTranslator:
                 handle_result("error", f"Invalid path for experiment: {str(e)}")
             return Code.FAILED
 
-        # Enforce active long-lived experiment node reservations
+        # Enforce active long-lived experiment node reservations & inter-tick gap fit
+        node_str_ids = [str(a) for a in agents]
+        exp_params = extract_exp_params(parameters.get("exp_params"), parameters.get("payload_data"))
+
+        max_seq_slots = max(
+            (len(get_timeslot_mask(seq_grp.sequences)) for seq_grp in exp_def.agent_sequences),
+            default=1,
+        )
+        req_dur_sec = max_seq_slots * Constants.SLOTSIZE.total_seconds()
+        for dur_key in ("duration", "sequence_duration_sec"):
+            raw_d = exp_params.get(dur_key)
+            if isinstance(raw_d, (int, float)) and not isinstance(raw_d, bool) and raw_d > 0:
+                req_dur_sec = max(req_dur_sec, float(raw_d))
+
         reservation_table = getattr(self.context, "reservation_table", None)
         if reservation_table is not None:
             ok, reason = reservation_table.can_admit(
-                [str(a) for a in agents],
+                node_str_ids,
                 is_long_lived=False,
+                required_duration_sec=req_dur_sec,
                 requester_exp_id=parameters.get("id"),
             )
             if not ok:
@@ -331,28 +397,14 @@ class RequestTranslator:
         if not all_agents_ready:
             return Code.FAILED
 
+        short_ctx = (
+            reservation_table.track_short_execution(node_str_ids)
+            if reservation_table is not None and hasattr(reservation_table, "track_short_execution")
+            else nullcontext()
+        )
         try:
-            # Get experiment parameters - could come from params or payload_data
-            exp_params = dict(parameters.get("exp_params") or {})
-            payload_data = parameters.get("payload_data")
-            if payload_data is not None:
-                raw_payload = getattr(payload_data, "payload", payload_data)
-                if hasattr(raw_payload, "serialize"):
-                    try:
-                        raw_payload = json.loads(raw_payload.serialize())
-                    except Exception:
-                        raw_payload = {}
-                elif hasattr(raw_payload, "as_dict"):
-                    try:
-                        raw_payload = raw_payload.as_dict()
-                    except Exception:
-                        raw_payload = {}
-                if isinstance(raw_payload, dict):
-                    for k, v in raw_payload.items():
-                        if isinstance(v, (str, int, float)) and not isinstance(v, bool):
-                            exp_params.setdefault(k, v)
-
-            rc = await self.translate_request(parameters["id"], exp_def, exp_params, agents, handle_result)
+            with short_ctx:
+                rc = await self.translate_request(parameters["id"], exp_def, exp_params, agents, handle_result)
             if rc != Code.OK:
                 await self.context.scheduler.cancel_tasks(parameters["id"], agents)
             return rc
@@ -401,20 +453,14 @@ class RequestTranslator:
         # which would exceed common_bit's length and make bitarray.find() return -1.
         max_needed = max(
             min(len(get_timeslot_mask(i.sequences)), Constants.MAX_TIMESLOTS)
-            for idx, i in enumerate(exp_def.agent_sequences)
+            for i in exp_def.agent_sequences
         )
-        slot_mask = bitarray("1" * max_needed)
-
-        common_bit = bitarray("1" * Constants.MAX_TIMESLOTS)
-        for agent_id in agent_ids:
-            common_bit = bitarray(availabilities[agent_id]) & common_bit
-
-        start_index = (common_bit).find(slot_mask)
+        start_index = find_common_slot_offset(agent_ids, availabilities, max_needed)
 
         if start_index == -1:
             raise Exception(
                 f"No common free timeslot found across agents {agent_ids} "
-                f"for experiment requiring {len(slot_mask)} slots"
+                f"for experiment requiring {max_needed} slots"
             )
 
         for i in range(len(exp_def.agent_sequences)):
@@ -447,7 +493,7 @@ class RequestTranslator:
             param["numSlots"] = Constants.MAX_TIMESLOTS
 
             availabilities = await self.context.scheduler.get_timeslots(agent_ids, param)
-        
+
         slots_to_allocate = self.find_common_slot(agent_ids, availabilities, exp_def)
 
         return start_time, slots_to_allocate
@@ -455,51 +501,55 @@ class RequestTranslator:
     async def execute_single_burst(self, exp_id, exp, exp_params, agent_ids):
         """Allocate slots, submit sequences, and collect results for one experiment run."""
         logger.info(f"translating request: {exp_id}")
-        rpc_exp_params = []
-        for k, v in exp_params.items():
-            if isinstance(v, (str, int, float)) and not isinstance(v, bool):
-                rpc_exp_params.append(Parameter(name=k, value=v))
+        merged = dict(exp_params or {})
         exp_type = getattr(exp, "exp_type", None)
-        if exp_type and "exp_type" not in exp_params:
-            rpc_exp_params.append(Parameter(name="exp_type", value=exp_type))
+        if exp_type and "exp_type" not in merged:
+            merged["exp_type"] = exp_type
+        rpc_exp_params = to_rpc_params(merged, as_models=True)
 
         try:
-            start_time, timeslots = await self.get_slots_to_allocate(agent_ids, exp)
-            submit_tasks = []
+            alloc_lock_cm = (
+                self.context.get_agent_alloc_locks(agent_ids)
+                if hasattr(self.context, "get_agent_alloc_locks")
+                else nullcontext()
+            )
+            async with alloc_lock_cm:
+                start_time, timeslots = await self.get_slots_to_allocate(agent_ids, exp)
+                submit_tasks = []
 
-            for idx in range(len(exp.agent_sequences)):
-                agent_sequence = exp.agent_sequences[idx]
-                agent_id = agent_ids[idx]
-                timeslot_mask = timeslots[agent_id]
-                logger.info(f"timeslots: {timeslots[agent_id]}")
-                allocations = []
+                for idx in range(len(exp.agent_sequences)):
+                    agent_sequence = exp.agent_sequences[idx]
+                    agent_id = agent_ids[idx]
+                    timeslot_mask = timeslots[agent_id]
+                    logger.info(f"timeslots: {timeslots[agent_id]}")
+                    allocations = []
 
-                for sequence in agent_sequence.sequences:
-                    timeslot = get_num_timeslot(sequence)
-                    assigned = timeslot_mask[:timeslot]
-                    timeslot_mask = timeslot_mask[timeslot:]
-                    if not assigned:
-                        continue
-                    allocation = {
-                        "expName": sequence.name,
-                        "className": sequence.class_name,
-                        "parameters": rpc_exp_params,
-                        "timeSlot": assigned,
+                    for sequence in agent_sequence.sequences:
+                        timeslot = get_num_timeslot(sequence)
+                        assigned = timeslot_mask[:timeslot]
+                        timeslot_mask = timeslot_mask[timeslot:]
+                        if not assigned:
+                            continue
+                        allocation = {
+                            "expName": sequence.name,
+                            "className": sequence.class_name,
+                            "parameters": rpc_exp_params,
+                            "timeSlot": assigned,
+                        }
+                        allocations.append(allocation)
+                        logger.info(
+                            f"Submitting sequences {sequence.name} to {agent_id} with slot {allocation['timeSlot']}"
+                        )
+
+                    schedule_params = {
+                        "type": "submit",
+                        "exp_id": exp_id,
+                        "timeslotBase": start_time,
+                        "allocations": allocations,
                     }
-                    allocations.append(allocation)
-                    logger.info(
-                        f"Submitting sequences {sequence.name} to {agent_id} with slot {allocation['timeSlot']}"
-                    )
+                    submit_tasks.append(self.submit(agent_id, schedule_params))
 
-                schedule_params = {
-                    "type": "submit",
-                    "exp_id": exp_id,
-                    "timeslotBase": start_time,
-                    "allocations": allocations,
-                }
-                submit_tasks.append(self.submit(agent_id, schedule_params))
-
-            submit_results = await asyncio.gather(*submit_tasks, return_exceptions=True)
+                submit_results = await asyncio.gather(*submit_tasks, return_exceptions=True)
             for idx, result in enumerate(submit_results):
                 if isinstance(result, Exception):
                     raise Exception(f"Failed to allocate task to agent {agent_ids[idx]}: {result}")

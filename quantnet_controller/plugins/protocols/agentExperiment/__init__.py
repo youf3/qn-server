@@ -52,9 +52,8 @@ class ExperimentProtocol(ProtocolPlugin):
             ("experiment.getResult", None, "quantnet_mq.schema.models.experiment.getResult"),
             ("experiment.cancel", None, "quantnet_mq.schema.models.experiment.cancel"),
             ("experiment.cleanUp", None, "quantnet_mq.schema.models.experiment.cleanUp"),
-            ("experiment.startResident", None, "quantnet_mq.schema.models.experiment.startResident"),
-            ("experiment.checkResident", None, "quantnet_mq.schema.models.experiment.checkResident"),
-            ("experiment.stopResident", None, "quantnet_mq.schema.models.experiment.stopResident"),
+            ("experiment.pause", None, "quantnet_mq.schema.models.experiment.pause"),
+            ("experiment.resume", None, "quantnet_mq.schema.models.experiment.resume"),
         ]
 
         self._server_commands = [
@@ -64,7 +63,9 @@ class ExperimentProtocol(ProtocolPlugin):
             ("experiment.cancel", self.handle_cancel, "quantnet_mq.schema.models.experimentControl"),
             ("experiment.get_ticks", self.handle_get_ticks, "quantnet_mq.schema.models.experimentControl"),
         ]
-        self._msg_commands = list()
+        self._msg_commands = [
+            ("longlived/tick", self.handle_agent_tick),
+        ]
         self.ctx = context
         self._bg_tasks = set()
 
@@ -86,55 +87,24 @@ class ExperimentProtocol(ProtocolPlugin):
     def _get_mgr(self):
         return getattr(self.ctx, "long_lived_mgr", None)
 
-    async def handle_pause(self, request):
-        ctrl = experimentControl(**request) if not isinstance(request, experimentControl) else request
-        exp_id = str(_unwrap(ctrl.payload.exp_id, ""))
+    async def handle_agent_tick(self, raw_msg):
         mgr = self._get_mgr()
         if mgr is None:
-            rc = Code.FAILED
-            err = "Long-lived manager unavailable"
-        else:
-            rc, err = await mgr.pause(exp_id)
-        return experimentControlResponse(
-            status=responseStatus(code=rc.value, value=rc.name, message=err),
-            exp_id=exp_id,
-        )
+            return
+        try:
+            data = json.loads(raw_msg) if isinstance(raw_msg, (str, bytes)) else raw_msg
+            if isinstance(data, dict) and isinstance(data.get("value"), dict):
+                payload = data["value"]
+            else:
+                payload = data
+            if isinstance(payload, dict):
+                await mgr.on_agent_tick(payload)
+        except Exception as exc:
+            logger.warning(f"Failed to handle agentExperimentTick message: {exc}")
 
-    async def handle_resume(self, request):
+    async def _dispatch_control(self, action: str, request):
         ctrl = experimentControl(**request) if not isinstance(request, experimentControl) else request
         exp_id = str(_unwrap(ctrl.payload.exp_id, ""))
-        mgr = self._get_mgr()
-        if mgr is None:
-            rc = Code.FAILED
-            err = "Long-lived manager unavailable"
-        else:
-            rc, err = await mgr.resume(exp_id)
-        return experimentControlResponse(
-            status=responseStatus(code=rc.value, value=rc.name, message=err),
-            exp_id=exp_id,
-        )
-
-    async def handle_cancel(self, request):
-        ctrl = experimentControl(**request) if not isinstance(request, experimentControl) else request
-        exp_id = str(_unwrap(ctrl.payload.exp_id, ""))
-        mgr = self._get_mgr()
-        if mgr is None:
-            rc = Code.FAILED
-            err = "Long-lived manager unavailable"
-        else:
-            rc, err = await mgr.cancel(exp_id)
-        return experimentControlResponse(
-            status=responseStatus(code=rc.value, value=rc.name, message=err),
-            exp_id=exp_id,
-        )
-
-    async def handle_get_ticks(self, request):
-        ctrl = experimentControl(**request) if not isinstance(request, experimentControl) else request
-        exp_id = str(_unwrap(ctrl.payload.exp_id, ""))
-        limit = int(_unwrap(getattr(ctrl.payload, "limit", None), 100) or 100)
-        offset = int(_unwrap(getattr(ctrl.payload, "offset", None), 0) or 0)
-        since_raw = _unwrap(getattr(ctrl.payload, "since_seq", None), None)
-        since_seq = int(since_raw) if since_raw is not None else None
         mgr = self._get_mgr()
         if mgr is None:
             return experimentControlResponse(
@@ -143,14 +113,39 @@ class ExperimentProtocol(ProtocolPlugin):
                 ),
                 exp_id=exp_id,
             )
-        rc, ticks, total, summary = await mgr.get_ticks(exp_id, limit=limit, offset=offset, since_seq=since_seq)
+        if action == "get_ticks":
+            limit = int(_unwrap(getattr(ctrl.payload, "limit", None), 100) or 100)
+            offset = int(_unwrap(getattr(ctrl.payload, "offset", None), 0) or 0)
+            since_raw = _unwrap(getattr(ctrl.payload, "since_seq", None), None)
+            rc, ticks, total, summary = await mgr.get_ticks(
+                exp_id, limit=limit, offset=offset, since_seq=int(since_raw) if since_raw is not None else None
+            )
+            return experimentControlResponse(
+                status=responseStatus(code=rc.value, value=rc.name), exp_id=exp_id,
+                ticks=ticks, total=total, summary=summary if isinstance(summary, dict) else {},
+            )
+        if action == "pause":
+            raw_yield = _unwrap(getattr(ctrl.payload, "yield_nodes", None), None)
+            rc, err = await mgr.pause(exp_id, yield_nodes=bool(raw_yield) if raw_yield is not None else None)
+        elif action == "resume":
+            rc, err = await mgr.resume(exp_id)
+        else:
+            rc, err = await mgr.cancel(exp_id)
         return experimentControlResponse(
-            status=responseStatus(code=rc.value, value=rc.name),
-            exp_id=exp_id,
-            ticks=ticks,
-            total=total,
-            summary=summary if isinstance(summary, dict) else {},
+            status=responseStatus(code=rc.value, value=rc.name, message=err), exp_id=exp_id,
         )
+
+    async def handle_pause(self, request):
+        return await self._dispatch_control("pause", request)
+
+    async def handle_resume(self, request):
+        return await self._dispatch_control("resume", request)
+
+    async def handle_cancel(self, request):
+        return await self._dispatch_control("cancel", request)
+
+    async def handle_get_ticks(self, request):
+        return await self._dispatch_control("get_ticks", request)
 
     async def handle_experiment(self, request):
         """Handle Experiment submission, queries, and long-lived lifecycle controls."""
@@ -210,7 +205,14 @@ class ExperimentProtocol(ProtocolPlugin):
             else:
                 res_table = getattr(self.ctx, "reservation_table", None)
                 if res_table is not None:
-                    ok, reason = res_table.can_admit([str(a) for a in agent_ids], is_long_lived=False)
+                    req_dur_sec = exp_params_dict.get("duration") or exp_params_dict.get("sequence_duration_sec")
+                    if req_dur_sec is not None:
+                        req_dur_sec = float(req_dur_sec)
+                    ok, reason = res_table.can_admit(
+                        [str(a) for a in agent_ids],
+                        is_long_lived=False,
+                        required_duration_sec=req_dur_sec,
+                    )
                     if not ok:
                         req.update_status(Code.RESOURCE_BUSY, reason)
                         self.request_manager.db_handler.upsert({"id": req.id}, req.to_dict())
@@ -247,40 +249,6 @@ class ExperimentProtocol(ProtocolPlugin):
                         "exp_id": req.id,
                     }
                 ],
-            )
-
-        elif req_type in ("pause", "resume", "cancel", "get_ticks"):
-            payload = agentExperiment(**request)
-            params = _to_plain(payload.payload.parameters) or {}
-            exp_id = str(params.get("id") or "")
-            mgr = self._get_mgr()
-            if mgr is None or not exp_id:
-                return agentExperimentResponse(
-                    status=responseStatus(
-                        code=Code.INVALID_ARGUMENT.value,
-                        value=Code.INVALID_ARGUMENT.name,
-                        message="Missing experiment id or manager",
-                    ),
-                    experiments=[],
-                )
-            if req_type == "pause":
-                rc, err = await mgr.pause(exp_id)
-                return agentExperimentResponse(status=responseStatus(code=rc.value, value=rc.name, message=err))
-            if req_type == "resume":
-                rc, err = await mgr.resume(exp_id)
-                return agentExperimentResponse(status=responseStatus(code=rc.value, value=rc.name, message=err))
-            if req_type == "cancel":
-                rc, err = await mgr.cancel(exp_id)
-                return agentExperimentResponse(status=responseStatus(code=rc.value, value=rc.name, message=err))
-            limit = int(params.get("limit", 100))
-            offset = int(params.get("offset", 0))
-            since_seq = params.get("since_seq")
-            rc, ticks, total, summary = await mgr.get_ticks(exp_id, limit=limit, offset=offset, since_seq=since_seq)
-            return agentExperimentResponse(
-                status=responseStatus(code=rc.value, value=rc.name),
-                ticks=ticks,
-                total=total,
-                summary=summary if isinstance(summary, dict) else {},
             )
 
         elif req_type == "get":
